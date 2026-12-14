@@ -157,7 +157,7 @@ BASE_STYLES = """
         border-color: var(--violet-bright);
         box-shadow: 0 0 0 2px var(--violet-glow);
     }
-    button {
+    button.primary-btn {
         width: 100%;
         margin-top: 18px;
         padding: 12px;
@@ -170,8 +170,42 @@ BASE_STYLES = """
         cursor: pointer;
         box-shadow: 0 4px 18px var(--violet-glow);
     }
-    button:hover {
+    button.primary-btn:hover {
         filter: brightness(1.08);
+    }
+    button.del-btn {
+        padding: 6px 10px;
+        border: 1px solid #ef4444;
+        border-radius: 6px;
+        background: rgba(153, 27, 27, 0.25);
+        color: #fecaca;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+    }
+    button.del-btn:hover {
+        background: rgba(185, 28, 28, 0.45);
+    }
+    button.clean-btn {
+        padding: 7px 12px;
+        border: 1px solid var(--violet-main);
+        border-radius: 7px;
+        background: rgba(139, 92, 246, 0.18);
+        color: #ede9fe;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+    }
+    .card-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+        margin-bottom: 12px;
+    }
+    .card-head h2 {
+        margin: 0;
     }
     .topbar {
         display: flex;
@@ -252,7 +286,7 @@ def render_login(error: str = "") -> str:
                 <label>Token / Password</label>
                 <input type="password" name="password" placeholder="Token / Password" required autocomplete="current-password" />
 
-                <button type="submit">Se connecter</button>
+                <button class="primary-btn" type="submit">Se connecter</button>
             </form>
         </div>
     </body>
@@ -414,7 +448,12 @@ def admin_panel(request: Request):
             <td>{c["duration_days"]} j</td>
             <td>{c["expires_at"][:19].replace("T", " ")}</td>
             <td>{max_label}</td>
-            <td>{"Actif" if c["active"] == 1 else "Inactif"}</td>
+            <td>
+                <form method="post" action="/admin/delete" style="display:inline;">
+                    <input type="hidden" name="code" value="{c["code"]}" />
+                    <button class="del-btn" type="submit">Supprimer</button>
+                </form>
+            </td>
         </tr>
         """
 
@@ -463,7 +502,7 @@ def admin_panel(request: Request):
                         {device_options}
                     </select>
 
-                    <button type="submit">Créer le token</button>
+                    <button class="primary-btn" type="submit">Créer le token</button>
                 </form>
             </div>
 
@@ -477,7 +516,7 @@ def admin_panel(request: Request):
                                 <th>Durée</th>
                                 <th>Expire (UTC)</th>
                                 <th>Devices</th>
-                                <th>Statut</th>
+                                <th>Action</th>
                             </tr>
                         </thead>
                         <tbody>{codes_rows}</tbody>
@@ -486,7 +525,12 @@ def admin_panel(request: Request):
             </div>
 
             <div class="card">
-                <h2>Connexions &amp; IP des utilisateurs</h2>
+                <div class="card-head">
+                    <h2>Connexions &amp; IP des utilisateurs</h2>
+                    <form method="post" action="/admin/clean-invalid" style="display:inline;">
+                        <button class="clean-btn" type="submit">Enlever les "invalid"</button>
+                    </form>
+                </div>
                 <div class="table-wrap">
                     <table>
                         <thead>
@@ -536,6 +580,36 @@ def admin_create_code(
         """,
         (final_code, duration_days, expires_at, parsed_max, now.isoformat()),
     )
+    conn.commit()
+    conn.close()
+
+    return RedirectResponse(url="/admin", status_code=303)
+
+
+@app.post("/admin/delete")
+def admin_delete_code(request: Request, code: str = Form(...)):
+    cookie = request.cookies.get("laskar_session")
+    if not verify_session_cookie(cookie):
+        return HTMLResponse(render_login(), status_code=401)
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM activation_codes WHERE code = ?", (code.strip(),))
+    conn.commit()
+    conn.close()
+
+    return RedirectResponse(url="/admin", status_code=303)
+
+
+@app.post("/admin/clean-invalid")
+def admin_clean_invalid(request: Request):
+    cookie = request.cookies.get("laskar_session")
+    if not verify_session_cookie(cookie):
+        return HTMLResponse(render_login(), status_code=401)
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM activation_logs WHERE status = 'invalid'")
     conn.commit()
     conn.close()
 
