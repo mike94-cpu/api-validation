@@ -694,3 +694,49 @@ def admin_clean_invalid(request: Request):
     conn.close()
 
     return RedirectResponse(url="/admin", status_code=303)
+
+
+class JokerUnlockPayload(BaseModel):
+    mode: Optional[str] = "code"
+    code: Optional[str] = ""
+    device_id: Optional[str] = "JOKER294-DEVICE-UNKNOWN"
+    platform: Optional[str] = "android"
+    device_name: Optional[str] = "JOKER294 Android"
+
+
+@app.post("/api/v6/unlock")
+def joker_v6_unlock(payload: JokerUnlockPayload, request: Request):
+    ip = get_client_ip(request)
+    now = datetime.now(timezone.utc)
+    code_clean = (payload.code or "").strip()
+    dev_id = payload.device_id or "JOKER294-DEVICE-UNKNOWN"
+    app_label = payload.device_name or "JOKER294"
+
+    conn = get_db()
+    cur = conn.cursor()
+
+    ok, _, detail_msg, row, devices_used = _evaluate_code(
+        cur, code_clean, dev_id, ip, app_label, now
+    )
+    conn.commit()
+    conn.close()
+
+    if not ok:
+        return {
+            "authorized": False,
+            "success": False,
+            "valid": False,
+            "message": detail_msg,
+        }
+
+    max_dev = row["max_devices"]
+    return {
+        "authorized": True,
+        "success": True,
+        "valid": True,
+        "code": code_clean,
+        "expires_at": row["expires_at"],
+        "max_devices": "unlimited" if max_dev is None else max_dev,
+        "devices_used": devices_used,
+        "keys": {},
+    }
