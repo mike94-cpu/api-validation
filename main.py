@@ -83,6 +83,71 @@ def get_client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+def _evaluate_code(cur, code_clean: str, device_id: Optional[str], ip: str, app_id: str, now: datetime):
+    row = cur.execute(
+        "SELECT * FROM activation_codes WHERE code = ?", (code_clean,)
+    ).fetchone()
+
+    if not row or row["active"] != 1:
+        cur.execute(
+            """
+            INSERT INTO activation_logs (code, device_id, ip_address, app_id, status, created_at)
+            VALUES (?, ?, ?, ?, 'invalid', ?)
+            """,
+            (code_clean, device_id, ip, app_id, now.isoformat()),
+        )
+        return False, 400, "Code invalide ou inactif", None, 0
+
+    expires_dt = datetime.fromisoformat(row["expires_at"])
+    if now >= expires_dt:
+        cur.execute(
+            """
+            INSERT INTO activation_logs (code, device_id, ip_address, app_id, status, created_at)
+            VALUES (?, ?, ?, ?, 'expired', ?)
+            """,
+            (code_clean, device_id, ip, app_id, now.isoformat()),
+        )
+        return False, 400, "Code expiré", None, 0
+
+    distinct_devices = [
+        r["device_id"]
+        for r in cur.execute(
+            """
+            SELECT DISTINCT device_id FROM activation_logs
+            WHERE code = ? AND status = 'valid' AND device_id IS NOT NULL
+            """,
+            (code_clean,),
+        ).fetchall()
+    ]
+
+    max_dev = row["max_devices"]
+    if max_dev is not None:
+        already_known = device_id in distinct_devices
+        if not already_known and len(distinct_devices) >= max_dev:
+            cur.execute(
+                """
+                INSERT INTO activation_logs (code, device_id, ip_address, app_id, status, created_at)
+                VALUES (?, ?, ?, ?, 'device_limit', ?)
+                """,
+                (code_clean, device_id, ip, app_id, now.isoformat()),
+            )
+            return False, 403, f"Limite de {max_dev} appareil(s) atteinte", None, 0
+
+    cur.execute(
+        """
+        INSERT INTO activation_logs (code, device_id, ip_address, app_id, status, created_at)
+        VALUES (?, ?, ?, ?, 'valid', ?)
+        """,
+        (code_clean, device_id, ip, app_id, now.isoformat()),
+    )
+
+    used_set = set(distinct_devices)
+    if device_id:
+        used_set.add(device_id)
+
+    return True, 200, "OK", row, len(used_set)
+
+
 BASE_STYLES = """
 <style>
     :root {
@@ -300,6 +365,15 @@ class ValidatePayload(BaseModel):
     appId: Optional[str] = "default"
 
 
+class ClientControlPayload(BaseModel):
+    mode: Optional[str] = "code"
+    code: Optional[str] = ""
+    device_id: Optional[str] = "unknown-device"
+    platform: Optional[str] = "Android"
+    model: Optional[str] = ""
+    abi: Optional[str] = ""
+
+
 @app.post("/api/v1/validate")
 def validate_code(payload: ValidatePayload, request: Request):
     ip = get_client_ip(request)
@@ -309,86 +383,92 @@ def validate_code(payload: ValidatePayload, request: Request):
     conn = get_db()
     cur = conn.cursor()
 
-    row = cur.execute(
-        "SELECT * FROM activation_codes WHERE code = ?", (code_clean,)
-    ).fetchone()
-
-    if not row or row["active"] != 1:
-        cur.execute(
-            """
-            INSERT INTO activation_logs (code, device_id, ip_address, app_id, status, created_at)
-            VALUES (?, ?, ?, ?, 'invalid', ?)
-            """,
-            (code_clean, payload.deviceId, ip, payload.appId, now.isoformat()),
-        )
-        conn.commit()
-        conn.close()
-        raise HTTPException(status_code=400, detail="Code invalide ou inactif")
-
-    expires_dt = datetime.fromisoformat(row["expires_at"])
-    if now >= expires_dt:
-        cur.execute(
-            """
-            INSERT INTO activation_logs (code, device_id, ip_address, app_id, status, created_at)
-            VALUES (?, ?, ?, ?, 'expired', ?)
-            """,
-            (code_clean, payload.deviceId, ip, payload.appId, now.isoformat()),
-        )
-        conn.commit()
-        conn.close()
-        raise HTTPException(status_code=400, detail="Code expiré")
-
-    distinct_devices = [
-        r["device_id"]
-        for r in cur.execute(
-            """
-            SELECT DISTINCT device_id FROM activation_logs
-            WHERE code = ? AND status = 'valid' AND device_id IS NOT NULL
-            """,
-            (code_clean,),
-        ).fetchall()
-    ]
-
-    max_dev = row["max_devices"]
-    if max_dev is not None:
-        already_known = payload.deviceId in distinct_devices
-        if not already_known and len(distinct_devices) >= max_dev:
-            cur.execute(
-                """
-                INSERT INTO activation_logs (code, device_id, ip_address, app_id, status, created_at)
-                VALUES (?, ?, ?, ?, 'device_limit', ?)
-                """,
-                (code_clean, payload.deviceId, ip, payload.appId, now.isoformat()),
-            )
-            conn.commit()
-            conn.close()
-            raise HTTPException(
-                status_code=403,
-                detail=f"Limite de {max_dev} appareil(s) atteinte",
-            )
-
-    cur.execute(
-        """
-        INSERT INTO activation_logs (code, device_id, ip_address, app_id, status, created_at)
-        VALUES (?, ?, ?, ?, 'valid', ?)
-        """,
-        (code_clean, payload.deviceId, ip, payload.appId, now.isoformat()),
+    ok, status_code, detail_msg, row, devices_used = _evaluate_code(
+        cur, code_clean, payload.deviceId, ip, payload.appId or "default", now
     )
     conn.commit()
     conn.close()
 
-    used_set = set(distinct_devices)
-    if payload.deviceId:
-        used_set.add(payload.deviceId)
+    if not ok:
+        raise HTTPException(status_code=status_code, detail=detail_msg)
 
+    max_dev = row["max_devices"]
     return {
         "success": True,
         "valid": True,
         "code": code_clean,
         "expires_at": row["expires_at"],
         "max_devices": "unlimited" if max_dev is None else max_dev,
-        "devices_used": len(used_set),
+        "devices_used": devices_used,
     }
+
+
+@app.get("/api/client/config")
+def client_config():
+    return {
+        "flagsReady": True,
+        "serviceKnown": True,
+        "serviceHealthy": True,
+        "deviceStatusKnown": True,
+        "deviceAllowed": True,
+        "syncAvailable": True,
+    }
+
+
+def _handle_client_key(payload: ClientControlPayload, request: Request):
+    ip = get_client_ip(request)
+    now = datetime.now(timezone.utc)
+    code_clean = (payload.code or "").strip()
+    dev_id = payload.device_id or "unknown-device"
+    app_label = payload.model or payload.platform or "QUTHM"
+
+    conn = get_db()
+    cur = conn.cursor()
+
+    ok, _, detail_msg, row, devices_used = _evaluate_code(
+        cur, code_clean, dev_id, ip, app_label, now
+    )
+    conn.commit()
+    conn.close()
+
+    if not ok:
+        return {
+            "success": False,
+            "valid": False,
+            "flagsReady": False,
+            "serviceKnown": True,
+            "serviceHealthy": True,
+            "deviceStatusKnown": True,
+            "deviceAllowed": False,
+            "syncAvailable": False,
+            "message": detail_msg,
+        }
+
+    max_dev = row["max_devices"]
+    return {
+        "success": True,
+        "valid": True,
+        "flagsReady": True,
+        "serviceKnown": True,
+        "serviceHealthy": True,
+        "deviceStatusKnown": True,
+        "deviceAllowed": True,
+        "syncAvailable": True,
+        "code": code_clean,
+        "expires_at": row["expires_at"],
+        "max_devices": "unlimited" if max_dev is None else max_dev,
+        "devices_used": devices_used,
+    }
+
+
+@app.post("/api/client/activate")
+def client_activate(payload: ClientControlPayload, request: Request):
+    return _handle_client_key(payload, request)
+
+
+@app.post("/api/client/heartbeat")
+def client_heartbeat(payload: ClientControlPayload, request: Request):
+    return _handle_client_key(payload, request)
 
 
 @app.post("/admin/login")
