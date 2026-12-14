@@ -348,6 +348,7 @@ def validate_code(payload: ValidatePayload, request: Request):
         used_set.add(payload.deviceId)
 
     return {
+        "success": True,
         "valid": True,
         "code": code_clean,
         "expires_at": row["expires_at"],
