@@ -40,12 +40,19 @@ def verify_session_cookie(cookie_val: Optional[str]) -> bool:
 
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
     return conn
 
 
 def init_db():
+    db_dir = os.path.dirname(os.path.abspath(DB_PATH))
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+    existed = os.path.exists(DB_PATH)
+    print(f"[DB] Using DB_PATH={os.path.abspath(DB_PATH)} (existed_before_init={existed})")
+
     conn = get_db()
     cur = conn.cursor()
     cur.execute("""
@@ -99,6 +106,8 @@ def _evaluate_code(cur, code_clean: str, device_id: Optional[str], ip: str, app_
         return False, 400, "Code invalide ou inactif", None, 0
 
     expires_dt = datetime.fromisoformat(row["expires_at"])
+    if expires_dt.tzinfo is None:
+        expires_dt = expires_dt.replace(tzinfo=timezone.utc)
     if now >= expires_dt:
         cur.execute(
             """
@@ -473,7 +482,9 @@ def client_heartbeat(payload: ClientControlPayload, request: Request):
 
 @app.post("/admin/login")
 def admin_login(username: str = Form(...), password: str = Form(...)):
-    if username.strip() == ADMIN_USER and password == ADMIN_TOKEN:
+    user_ok = hmac.compare_digest(username.strip(), ADMIN_USER)
+    pass_ok = hmac.compare_digest(password, ADMIN_TOKEN)
+    if user_ok and pass_ok:
         resp = RedirectResponse(url="/admin", status_code=303)
         resp.set_cookie(
             key="laskar_session",
