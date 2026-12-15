@@ -1,9 +1,11 @@
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, Form, HTTPException, Request
@@ -12,7 +14,11 @@ from pydantic import BaseModel
 
 app = FastAPI()
 
-DB_PATH = os.getenv("DB_PATH", "activations.db")
+BASE_DIR = Path(__file__).resolve().parent
+_env_db = os.getenv("DB_PATH")
+DB_PATH = str(Path(_env_db)) if _env_db else str(BASE_DIR / "activations.db")
+BACKUP_PATH = Path(DB_PATH).with_suffix(".backup.json")
+
 ADMIN_USER = os.getenv("ADMIN_USER", "LaskarXMike")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "LaskarXMike120")
 SESSION_SECRET = os.getenv("SESSION_SECRET", "laskarxmike-violet-secret-key")
@@ -46,12 +52,45 @@ def get_db():
     return conn
 
 
+def sync_backup_from_db(conn: sqlite3.Connection):
+    rows = conn.execute("SELECT * FROM activation_codes").fetchall()
+    data = [dict(r) for r in rows]
+    BACKUP_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = BACKUP_PATH.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path.replace(BACKUP_PATH)
+
+
+def restore_from_backup_if_empty(conn: sqlite3.Connection):
+    count = conn.execute("SELECT COUNT(*) AS cnt FROM activation_codes").fetchone()["cnt"]
+    if count == 0 and BACKUP_PATH.exists():
+        try:
+            items = json.loads(BACKUP_PATH.read_text(encoding="utf-8"))
+            for item in items:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO activation_codes
+                        (code, duration_days, expires_at, max_devices, active, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item["code"],
+                        item["duration_days"],
+                        item["expires_at"],
+                        item.get("max_devices"),
+                        item.get("active", 1),
+                        item["created_at"],
+                    ),
+                )
+            conn.commit()
+        except Exception as e:
+            print(f"[BACKUP] Restore error: {e}")
+
+
 def init_db():
-    db_dir = os.path.dirname(os.path.abspath(DB_PATH))
-    if db_dir:
-        os.makedirs(db_dir, exist_ok=True)
-    existed = os.path.exists(DB_PATH)
-    print(f"[DB] Using DB_PATH={os.path.abspath(DB_PATH)} (existed_before_init={existed})")
+    db_path_obj = Path(DB_PATH).resolve()
+    db_path_obj.parent.mkdir(parents=True, exist_ok=True)
+    print(f"[DB] Using DB_PATH={db_path_obj}")
 
     conn = get_db()
     cur = conn.cursor()
@@ -77,6 +116,8 @@ def init_db():
         )
     """)
     conn.commit()
+    restore_from_backup_if_empty(conn)
+    sync_backup_from_db(conn)
     conn.close()
 
 
@@ -672,6 +713,7 @@ def admin_create_code(
         (final_code, duration_days, expires_at, parsed_max, now.isoformat()),
     )
     conn.commit()
+    sync_backup_from_db(conn)
     conn.close()
 
     return RedirectResponse(url="/admin", status_code=303)
@@ -687,6 +729,7 @@ def admin_delete_code(request: Request, code: str = Form(...)):
     cur = conn.cursor()
     cur.execute("DELETE FROM activation_codes WHERE code = ?", (code.strip(),))
     conn.commit()
+    sync_backup_from_db(conn)
     conn.close()
 
     return RedirectResponse(url="/admin", status_code=303)
